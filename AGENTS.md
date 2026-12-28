@@ -43,12 +43,22 @@ any of them:
 ```
 
 Anything that shells out to pandoc/WeasyPrint or talks to the REST API is covered instead by the
-integration steps in `.github/workflows/ci.yml`, each an independent `docker run` plus an assertion.
-To run one of those locally, build the image first, then copy the relevant step's commands — e.g.
+integration steps in `.github/workflows/ci.yml`, each a run of the image plus an assertion. The
+workflow is one job per area (#28): `unit-tests` gates `build`, which builds the image once and
+uploads it as an artifact, and the area jobs (`smoke`, `host-wrappers`, `confluence-import`,
+`github-import`, `action-self-test`) each load it with `.github/actions/load-ci-image` and run in
+parallel. A step that adds coverage goes into the job for its area. Steps run the image through
+`.github/scripts/run-ci-image.sh`, which adds the workspace mount and the host network and forwards
+the mock credentials by name from the step's environment: the import jobs set those once in their
+job-level `env:`, and a negative test overrides or empties one in its own step's `env:`. The GitHub
+mock's settings travel as `MOCK_GITHUB_*` for the reason that script's header gives.
+
+To run a step locally, build the image first, then run the step's commands from the repository
+root. The helper works outside CI too, as long as the step's job-level `env:` is exported — e.g.
 the Mermaid rendering check:
 
 ```bash
-docker run --rm -v "$PWD:/workspace" ghcr.io/b-arol-o/publish-md-pdf:v2 sample-mermaid.md
+.github/scripts/run-ci-image.sh sample-mermaid.md
 pdftotext sample-mermaid.pdf - | grep -q erDiagram && echo "FAIL: rendered as literal code, not an image"
 ```
 
@@ -61,7 +71,7 @@ Linting is `super-linter/slim` over the whole codebase (`.github/workflows/lint.
 `VALIDATE_ALL_CODEBASE: true`), plus `.markdownlint.json` (120-char line length, tables/code blocks
 exempt) and `biome.json` (2-space indent) for any JSON/JS. There's no local lint script; the
 fastest local check for a shell change is
-`shellcheck -x lib/*.sh publish-md-pdf.sh entrypoint.sh tests/*.sh` — note `-x`, which is what
+`shellcheck -x lib/*.sh publish-md-pdf.sh entrypoint.sh tests/*.sh .github/scripts/*.sh` — note `-x`, which is what
 super-linter uses, and without which every `source` line reports a spurious SC1091.
 
 ## Architecture
@@ -128,6 +138,24 @@ adding a format means adding a module plus one row to the `case "$format"` block
   `confluence_safe_basename` (in `lib/common.sh`) sanitizes an attachment's title before it's used
   as a filename, since that title is server-controlled text this tool writes straight to disk.
 
+- `lib/fetch-github.sh` handles a GitHub issue/PR URL (`is_github_url` is checked _before_
+  `is_url`, so such a URL never reaches the Confluence importer). It fetches the issue, its
+  comments and — for a PR — the pull, reviews, review comments, commits and files, then renders
+  them in one pass with `lib/github-md.jq`, a jq _module_ (definitions only, loaded with
+  `-L lib` + `include "github-md"`) so `tests/test_fetch_github.sh` can call each helper directly.
+  The image ships jq **1.6** (bookworm), not 1.7: keywords such as `$end` aren't valid variable
+  names there, and `if` needs an `else` — a 1.7-only construct passes every local test and then
+  fails inside the container. The result is ordinary Markdown, so every `--format` is just the
+  `.md` conversion from there, with no bridge through `convert_md_file`. Three things are
+  load-bearing: `github_api_base` maps only github.com, `*.ghe.com` and an explicit
+  `GITHUB_SERVER_URL`→`GITHUB_API_URL` pair to an API host, since the token goes wherever it
+  points; pagination requests pages by number rather than following the `Link` header, so no URL
+  out of a response is fetched with the token; and `github_fetch_images` downloads an uploaded
+  image through the pre-signed URL in the API response's `body_html` (matched by the asset's UUID) with no
+  credentials, falling back to the original URL with the token only when it's on the issue's own
+  origin — a `user-attachments` URL in a private repository needs a browser session that a token
+  doesn't stand in for.
+
 ### Host-side wrappers under `scripts/`
 
 `scripts/publish-md-pdf.sh` and `scripts/publish-md-pdf.ps1` are _host_ wrappers around
@@ -145,15 +173,15 @@ load-bearing rather than incidental:
 - Host paths are translated into the container's view: `$PWD` is bind-mounted at `/workspace`, and
   anything outside it gets `/mnt/extra-N`. The image's `INFO:`/`ERROR:` output is then translated
   back, highest `N` first, so `/mnt/extra-1` can't eat the prefix of `/mnt/extra-10`.
-- Confluence credentials are forwarded **by name** (`-e CONFLUENCE_EMAIL`), never as
-  `-e VAR=value`, which would put the API token in the process list.
+- Confluence and GitHub credentials are forwarded **by name** (`-e CONFLUENCE_EMAIL`,
+  `-e GITHUB_TOKEN`), never as `-e VAR=value`, which would put the token in the process list.
 - `--user`/`HOME=/tmp` are added only on a non-Windows host: Docker Desktop already maps ownership
   back, and `id -u` doesn't exist there. `HOME=/tmp` is what keeps Mermaid rendering working under
   a UID with no `/etc/passwd` entry — see the same note in `README.md`.
 
 They're documented under "As a host-side helper script" in `README.md` and meant to be copied into
 a documentation repository, so a change here is a change other repositories will copy. The CI
-steps named "Host wrapper …" cover both against the locally built image; `PUBLISH_MD_PDF_IMAGE`
+job `host-wrappers` covers both against the locally built image; `PUBLISH_MD_PDF_IMAGE`
 overrides the tag they run.
 
 Two scripts, `md-to-confluence.sh` and `confluence-to-md.sh`, are deprecated v1 compatibility
